@@ -3,18 +3,21 @@ import requests
 from bs4 import BeautifulSoup
 from supabase import create_client, Client
 
-# --- 1. CONFIGURACIÓN ---
+# --- 1. CONFIGURACIÓN DE SEGURIDAD ---
+# GitHub Actions leerá esto desde los 'Secrets' que configuraste
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-# --- 2. PRODUCTOS ---
+# --- 2. LISTA DE PRODUCTOS (Podés agregar más acá) ---
 PRODUCTOS_A_BUSCAR = [
     "cerave crema hidratante",
-    "eucerin protector solar"
+    "eucerin protector solar",
+    "neutrogena hydro boost",
+    "dermaglos facial"
 ]
 
-# --- 3. FARMACIAS (Ahora le agregamos un 'tipo' para saber cómo leerlas) ---
+# --- 3. DICCIONARIO DE FARMACIAS ---
 FARMACIAS = [
     {
         "id": 1, "nombre": "Farmacity", "tipo": "api", 
@@ -27,23 +30,35 @@ FARMACIAS = [
     {
         "id": 3, "nombre": "Central Oeste", "tipo": "html", 
         "url_base": "https://www.centraloeste.com.ar/catalogsearch/result/?q="
+    },
+    {
+        "id": 4, "nombre": "Paradineiro", "tipo": "html", 
+        "url_base": "https://www.paradineirofarmacias.com.ar/shop?search=" 
     }
 ]
 
-headers = {"User-Agent": "Mozilla/5.0"}
+headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-# --- 4. FUNCIÓN PARA LIMPIAR PRECIOS COMO "$ 23.160,00" -> 23160.00 ---
+# --- 4. FUNCIÓN PARA LIMPIAR PRECIOS (Filtrado de centavos y dobles precios) ---
 def limpiar_precio(precio_texto):
     try:
-        # Le sacamos el $, los espacios, los puntos de miles y cambiamos la coma decimal por punto
-        precio_limpio = precio_texto.replace('$', '').replace(' ', '').replace('.', '').replace(',', '.')
-        return float(precio_limpio)
+        # Si vienen dos precios (viejo y nuevo), nos quedamos con el último después del '$'
+        if '$' in precio_texto:
+            precio_texto = precio_texto.split('$')[-1].strip()
+        
+        # Unificamos: sacamos puntos de miles y cambiamos coma por espacio para procesar
+        precio_texto = precio_texto.replace('.', '').replace(',', ' ')
+        
+        # Si hay un espacio (típico de centavos separados), lo cambiamos por un punto decimal real
+        precio_texto = precio_texto.replace(' ', '.')
+        
+        return float(precio_texto)
     except:
         return 0.0
 
-# --- 5. EL MOTOR MULTI-SISTEMA ---
+# --- 5. MOTOR DE EXTRACCIÓN ---
 def ejecutar_super_scraper():
-    print("🚀 Iniciando el Super Scraper v2.0...\n")
+    print("🚀 Iniciando Super Scraper Multi-Tienda...\n")
     
     for busqueda in PRODUCTOS_A_BUSCAR:
         print(f"--- 🧴 Buscando: {busqueda.upper()} ---")
@@ -53,86 +68,81 @@ def ejecutar_super_scraper():
             url = f"{farmacia['url_base']}{busqueda}"
             
             try:
-                respuesta = requests.get(url, headers=headers)
-                
+                respuesta = requests.get(url, headers=headers, timeout=15)
                 if respuesta.status_code not in [200, 206]:
-                    print(f"⚠️ Error de conexión en {farmacia['nombre']}")
                     continue
                 
-                # VARIABLES PARA GUARDAR EN BASE DE DATOS
                 nombre, link, ean, precio = "", "", "", 0.0
                 
-                # ==========================================
-                # LÓGICA 1: FARMACIAS CON API (Farmacity, Pigmento)
-                # ==========================================
+                # --- CASO API (Farmacity / Pigmento) ---
                 if farmacia['tipo'] == 'api':
                     productos = respuesta.json()
-                    if len(productos) == 0:
-                        print(f"❌ No se encontró en {farmacia['nombre']}")
-                        continue
-                        
+                    if not productos: continue
+                    
                     prod = productos[0]
-                    nombre = prod.get('productName')
-                    link = prod.get('link')
+                    nombre = prod.get('productName', '')
+                    link = prod.get('link', '')
                     item = prod['items'][0]
                     ean = item.get('ean', nombre)
-                    
                     try:
                         precio = float(item['sellers'][0]['commertialOffer']['Price'])
-                    except KeyError:
-                        precio = 0.0
+                    except: precio = 0.0
 
-                # ==========================================
-                # LÓGICA 2: FARMACIAS CON HTML (Central Oeste)
-                # ==========================================
+                # --- CASO HTML (Central Oeste / Paradineiro) ---
                 elif farmacia['tipo'] == 'html':
                     soup = BeautifulSoup(respuesta.text, 'html.parser')
-                    productos = soup.find_all('div', class_='product-item-info')
                     
-                    if len(productos) == 0:
-                        print(f"❌ No se encontró en {farmacia['nombre']}")
-                        continue
-                        
-                    # Agarramos la primera tarjeta
-                    prod = productos[0]
+                    if farmacia['nombre'] == 'Central Oeste':
+                        tarjetas = soup.find_all('div', class_='product-item-info')
+                    else: # Paradineiro
+                        tarjetas = soup.find_all('div', class_='product-list-item')
                     
-                    etiqueta_nombre = prod.find('a', class_='product-item-link')
-                    nombre = etiqueta_nombre.text.strip() if etiqueta_nombre else "Desconocido"
-                    link = etiqueta_nombre['href'] if etiqueta_nombre and 'href' in etiqueta_nombre.attrs else ""
+                    if not tarjetas: continue
                     
-                    # Como no hay código de barras visible, usamos el nombre como EAN
-                    ean = nombre 
+                    target = tarjetas[0] # Agarramos el primer resultado
                     
-                    etiqueta_precio = prod.find('span', class_='price')
-                    precio_texto = etiqueta_precio.text.strip() if etiqueta_precio else "0"
-                    precio = limpiar_precio(precio_texto)
+                    if farmacia['nombre'] == 'Central Oeste':
+                        tag_n = target.find('a', class_='product-item-link')
+                        nombre = tag_n.text.strip() if tag_n else "Desconocido"
+                        link = tag_n['href'] if tag_n and 'href' in tag_n.attrs else ""
+                        tag_p = target.find('span', class_='price')
+                        precio_raw = tag_p.text.strip() if tag_p else "0"
+                    else: # Paradineiro
+                        tag_n = target.find(['h2', 'h3', 'a', 'h4'], class_=lambda c: c and ('title' in c.lower() or 'name' in c.lower()))
+                        nombre = tag_n.text.strip() if tag_n else "Desconocido"
+                        link = tag_n['href'] if tag_n and 'href' in tag_n.attrs else ""
+                        if link.startswith('/'): link = "https://www.paradineirofarmacias.com.ar" + link
+                        tag_p = target.find(class_=lambda c: c and 'price' in c.lower())
+                        precio_raw = tag_p.text.strip() if tag_p else "0"
 
-                # ==========================================
-                # GUARDADO EN SUPABASE (Común para todas)
-                # ==========================================
-                if precio <= 0:
-                    print(f"⚠️ Sin stock o error de precio en {farmacia['nombre']}")
-                    continue
+                    ean = nombre
+                    precio = limpiar_precio(precio_raw)
 
-                print(f"✅ Encontrado: {nombre[:30]}... | ${precio}")
-                
-                datos_producto = {
-                    "ean": ean, "nombre": nombre, "marca": "Desconocida", "imagen_url": link
-                }
-                prod_db = supabase.table("productos").upsert(datos_producto).execute()
-                producto_id = prod_db.data[0]['id']
-                
-                datos_precio = {
-                    "producto_id": producto_id, "farmacia_id": farmacia["id"], 
-                    "precio": precio, "url_compra": link
-                }
-                supabase.table("precios").insert(datos_precio).execute()
+                # --- GUARDADO EN BASE DE DATOS ---
+                if precio > 0:
+                    print(f"✅ Encontrado: {nombre[:35]}... | ${precio}")
+                    
+                    # 1. Insertar/Actualizar Producto
+                    res_prod = supabase.table("productos").upsert({
+                        "ean": ean, "nombre": nombre, "marca": "Varios", "imagen_url": link
+                    }).execute()
+                    
+                    # 2. Insertar historial de precio
+                    if res_prod.data:
+                        producto_id = res_prod.data[0]['id']
+                        supabase.table("precios").insert({
+                            "producto_id": producto_id, 
+                            "farmacia_id": farmacia["id"], 
+                            "precio": precio, 
+                            "url_compra": link
+                        }).execute()
+                else:
+                    print(f"⚠️ Sin stock en {farmacia['nombre']}")
                     
             except Exception as e:
-                print(f"❌ Error fatal con {farmacia['nombre']}: {e}")
+                print(f"❌ Error en {farmacia['nombre']}: {e}")
         
-        print("-" * 40)
-        
-    print("🎉 ¡Proceso terminado! Base de datos actualizada con 3 farmacias.")
+        print("-" * 50)
 
-ejecutar_super_scraper()
+if __name__ == "__main__":
+    ejecutar_super_scraper()
